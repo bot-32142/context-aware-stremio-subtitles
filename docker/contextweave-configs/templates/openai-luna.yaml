@@ -1,0 +1,60 @@
+# Rendered for TARGET_LANGUAGE on container startup.
+version: 1
+default_workflow_profile: openai_luna
+
+connections:
+  luna:
+    display_name: GPT-6 Luna
+    provider: openai
+    api_key_env: OPENAI_API_KEY
+    base_url: https://api.openai.com/v1
+    default_model: gpt-6-luna
+    temperature: 1
+    timeout: 300
+    max_retries: 3
+    concurrency: 5
+
+workflow_profiles:
+  openai_luna:
+    profile_id: openai_luna
+    name: OpenAI GPT-6 Luna
+    kind: shared
+    target_language: __CONTEXTWEAVE_TARGET_LANGUAGE__
+    routes:
+      - step_id: extractor
+        step_label: Extractor
+        connection_id: luna
+        model: gpt-6-luna
+        step_config:
+          max_gleaning: 1
+
+      # Required by ContextWeave even with term and chunk summaries off.
+      - step_id: summarizer
+        step_label: Summarizer
+        connection_id: luna
+        model: gpt-6-luna
+
+      - step_id: glossary_translator
+        step_label: Glossary translator
+        connection_id: luna
+        model: gpt-6-luna
+
+      - step_id: translator
+        step_label: Translator
+        connection_id: luna
+        model: gpt-6-luna
+        step_config:
+          chunk_size: 1000
+          max_tokens_per_llm_call: 3500
+          strip_epub_ruby: true
+          dynamic_context_enabled: false
+
+      - step_id: polish
+        step_label: Polish
+        connection_id: luna
+        model: gpt-6-luna
+
+      - step_id: reviewer
+        step_label: Reviewer
+        connection_id: luna
+        model: gpt-6-luna

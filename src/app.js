@@ -8,6 +8,7 @@ const { mediaContextKey, parseStremioId } = require("./media");
 const { ProviderManager } = require("./providers");
 const { finalizeSubtitleResults, rankAndLimitSubtitles } = require("./subtitleRanking");
 const { contentTypeForFormat, normalizeSubtitleFormat } = require("./subtitleFormat");
+const { translationSources } = require("./translationSources");
 const { TranslationManager } = require("./translationManager");
 const { resolveBaseUrl } = require("./config");
 
@@ -80,7 +81,7 @@ function createApp({ config, provider, registry, contextweaveCli, translationMan
 
   app.get("/subtitles/:type/:id.json", async (req, res) => {
     try {
-      await handleSubtitles(req, res, { config, provider: resolvedProvider });
+      await handleSubtitles(req, res, { config, provider: resolvedProvider, translator });
     } catch (error) {
       log.warn(() => `[Route] subtitles ${req.params.type}/${req.params.id} failed: ${error.message}`);
       res.json({ subtitles: [] });
@@ -89,7 +90,7 @@ function createApp({ config, provider, registry, contextweaveCli, translationMan
 
   app.get("/subtitles/:type/:id/:extra.json", async (req, res) => {
     try {
-      await handleSubtitles(req, res, { config, provider: resolvedProvider });
+      await handleSubtitles(req, res, { config, provider: resolvedProvider, translator });
     } catch (error) {
       log.warn(() => `[Route] subtitles ${req.params.type}/${req.params.id} failed: ${error.message}`);
       res.json({ subtitles: [] });
@@ -147,7 +148,7 @@ function createApp({ config, provider, registry, contextweaveCli, translationMan
   return app;
 }
 
-async function handleSubtitles(req, res, { config, provider }) {
+async function handleSubtitles(req, res, { config, provider, translator }) {
   const mediaInfo = parseStremioId(req.params.type, req.params.id);
   if (!mediaInfo) {
     res.json({ subtitles: [] });
@@ -168,7 +169,6 @@ async function handleSubtitles(req, res, { config, provider }) {
     filename: extras.filename || "",
   });
 
-  const sourceLangs = new Set(config.sourceLanguages.map(normalizeLanguageCode));
   const targetLangs = new Set(config.targetLanguages.map(normalizeLanguageCode));
   const targetSubtitles = ranked.filter(subtitle => targetLangs.has(normalizeLanguageCode(subtitle.languageCode)));
   const directSubtitles = config.translationEnabled ? targetSubtitles : ranked;
@@ -181,19 +181,18 @@ async function handleSubtitles(req, res, { config, provider }) {
   const directTargetLangs = new Set(targetSubtitles.map(subtitle => normalizeLanguageCode(subtitle.languageCode)));
   const translationEntries = [];
   if (config.translationEnabled) {
-    const sourceSubtitles = ranked.filter(subtitle => sourceLangs.has(normalizeLanguageCode(subtitle.languageCode)));
-    const translationSource = sourceSubtitles.length
-      ? sourceSubtitles
-      : ranked.filter(subtitle => !targetLangs.has(normalizeLanguageCode(subtitle.languageCode))).slice(0, 1);
     for (const targetLanguage of config.targetLanguages) {
       if (directTargetLangs.has(normalizeLanguageCode(targetLanguage))) continue;
-      const subtitle = translationSource[0];
+      const previous = await translator.previousSource?.(mediaInfo, targetLanguage);
+      const choices = translationSources(found, config, previous, extras.filename || "");
+      const subtitle = choices[0];
       if (!subtitle) continue;
-      const url = new URL(`${baseUrl}/translate/${encodeURIComponent(subtitle.fileId)}/${encodeURIComponent(targetLanguage)}.${subtitleUrlFormat(subtitle)}`);
+      translator.rememberChoices?.(mediaInfo, targetLanguage, choices);
+      const url = new URL(`${baseUrl}/translate/${encodeURIComponent(subtitle.sourceFileId)}/${encodeURIComponent(targetLanguage)}.${subtitleUrlFormat(subtitle)}`);
       url.searchParams.set("type", req.params.type);
       url.searchParams.set("id", req.params.id);
       if (extras.filename) url.searchParams.set("filename", extras.filename);
-      url.searchParams.set("sourceLang", subtitle.languageCode);
+      url.searchParams.set("sourceLang", subtitle.sourceLanguage);
       translationEntries.push({
         id: `translate_${req.params.type}_${req.params.id}_to_${targetLanguage}`,
         lang: translatedSubtitleLang(targetLanguage),

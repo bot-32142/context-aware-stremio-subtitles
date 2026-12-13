@@ -5,6 +5,8 @@ const { getContextWeaveTargetLanguage } = require("./languages");
 const { mediaBookName, mediaContextKey, mediaTranslationKey } = require("./media");
 const { sha256, sha256Buffer } = require("./hash");
 const { detectSubtitleFormat, normalizeSubtitleFormat } = require("./subtitleFormat");
+const { prepareTranslationInput } = require("./translationInput");
+const { providerOf } = require("./translationSources");
 const { errorSubtitle, loadingSubtitle } = require("./subtitleMessages");
 
 class TranslationManager {
@@ -15,6 +17,47 @@ class TranslationManager {
     this.contextweaveCli = contextweaveCli;
     this.inFlight = new Map();
     this.bookLocks = new Map();
+    this.choices = new Map();
+  }
+
+  async previousSource(mediaInfo, targetLanguage) {
+    if (!mediaInfo.isEpisode || mediaInfo.episode <= 1) return null;
+    const previous = { ...mediaInfo, episode: mediaInfo.episode - 1 };
+    const translationKey = mediaTranslationKey(previous, targetLanguage);
+    const metadata = await readJsonIfExists(this._metadataPath(this._requestKey({ translationKey })));
+    return metadata?.translationKey === translationKey && metadata.cacheKey ? metadata : null;
+  }
+
+  rememberChoices(mediaInfo, targetLanguage, candidates) {
+    // Keep alternate download IDs server-side and bound the number of searches.
+    const key = sha256(mediaTranslationKey(mediaInfo, targetLanguage) + "|" + candidates[0].sourceFileId);
+    this.choices.delete(key);
+    this.choices.set(key, candidates);
+    if (this.choices.size > 256) this.choices.delete(this.choices.keys().next().value);
+  }
+
+  async _downloadUsableSource(job) {
+    const key = sha256(job.translationKey + "|" + job.sourceFileId);
+    const choices = this.choices.get(key) || [{
+      sourceFileId: job.sourceFileId,
+      sourceLanguage: job.sourceLanguage,
+      sourceProvider: providerOf(job.sourceFileId)
+    }];
+    let lastError;
+    let rejected = false;
+    for (const choice of choices) {
+      try {
+        const downloaded = await this.provider.download(choice.sourceFileId, { languageHint: choice.sourceLanguage });
+        const format = detectSubtitleFormat(downloaded.content, normalizeSubtitleFormat(downloaded.format));
+        const sourceContent = prepareTranslationInput(downloaded.content, format, choice.sourceLanguage);
+        if (sourceContent) return { ...choice, format, sourceContent };
+        rejected = true;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!rejected && lastError) throw lastError;
+    throw new Error("未找到可读的字幕，已跳过翻译，未调用模型。");
   }
 
   async requestTranslation({ sourceFileId, targetLanguage, mediaInfo, filename = "", sourceLanguage = "" }) {
@@ -41,12 +84,12 @@ class TranslationManager {
       sourceFileId,
       targetLanguage,
       mediaInfo,
-        filename,
-        sourceLanguage,
-        registryKey,
-        translationKey,
-        fingerprint
-      });
+      filename,
+      sourceLanguage,
+      registryKey,
+      translationKey,
+      fingerprint
+    });
     this.inFlight.set(requestKey, job);
     job.finally(() => this.inFlight.delete(requestKey)).catch(() => {});
     return { state: "loading", content: loadingSubtitle(), format: "srt", cacheKey: requestKey };
@@ -54,57 +97,30 @@ class TranslationManager {
 
   async _downloadAndRunTranslationJob(jobBase) {
     try {
-      const downloaded = await this.provider.download(jobBase.sourceFileId, { languageHint: jobBase.sourceLanguage });
-      const sourceContent = downloaded.content;
-      const format = normalizeSubtitleFormat(downloaded.format || detectSubtitleFormat(sourceContent));
+      const source = await this._downloadUsableSource(jobBase);
+      const { sourceContent, format, sourceFileId, sourceLanguage, sourceProvider, sourceGroup } = source;
       const sourceHash = sha256Buffer(Buffer.from(sourceContent, "utf8"));
-      const reusable = await this._recoverCachedBySourceHash({
-        requestKey: jobBase.requestKey,
-        registryKey: jobBase.registryKey,
+      const metadata = {
         translationKey: jobBase.translationKey,
+        registryKey: jobBase.registryKey,
         targetLanguage: jobBase.targetLanguage,
-        sourceHash,
-        fingerprint: jobBase.fingerprint
-      });
-      if (reusable) return;
+        fingerprint: jobBase.fingerprint,
+        sourceHash, sourceFileId, sourceLanguage, sourceProvider, sourceGroup
+      };
+      if (await this._recoverCachedBySourceHash({ ...metadata, requestKey: jobBase.requestKey })) return;
 
-      const cacheKey = sha256(
-        `${jobBase.translationKey}:${format}`
-      );
+      const cacheKey = sha256(jobBase.translationKey + ":" + format);
       const cached = await this._readCachedTranslation(cacheKey, format);
-      if (cached) {
-        await this._writeCacheMetadata(jobBase.requestKey, {
+      if (!cached) {
+        await this._runTranslationJob({
+          ...jobBase,
           cacheKey,
-          format: cached.format,
-          translationKey: jobBase.translationKey,
-          sourceHash,
-          sourceFileId: jobBase.sourceFileId,
-          sourceLanguage: jobBase.sourceLanguage,
-          registryKey: jobBase.registryKey,
-          targetLanguage: jobBase.targetLanguage,
-          fingerprint: jobBase.fingerprint
+          sourceContent,
+          format,
+          finalPath: this._finalPath(cacheKey, format)
         });
-        return;
       }
-
-      await this._runTranslationJob({
-        ...jobBase,
-        cacheKey,
-        sourceContent,
-        format,
-        finalPath: this._finalPath(cacheKey, format)
-      });
-      await this._writeCacheMetadata(jobBase.requestKey, {
-        cacheKey,
-        format,
-        translationKey: jobBase.translationKey,
-        sourceHash,
-        sourceFileId: jobBase.sourceFileId,
-        sourceLanguage: jobBase.sourceLanguage,
-        registryKey: jobBase.registryKey,
-        targetLanguage: jobBase.targetLanguage,
-        fingerprint: jobBase.fingerprint
-      });
+      await this._writeCacheMetadata(jobBase.requestKey, { ...metadata, cacheKey, format: cached?.format || format });
     } catch (error) {
       await this._writeError(jobBase.requestKey, error);
     }
@@ -120,18 +136,39 @@ class TranslationManager {
     try {
       await this._withBookLock(job.registryKey, async () => {
         const registryEntry = await this._resolveRegistryEntry(job);
+        const bookName = mediaBookName(job.mediaInfo, job.targetLanguage, job.filename);
         try {
           const data = await this.contextweaveCli.run({
             inputPath,
             outputPath,
             format: job.format,
             bookId: registryEntry?.bookId || "",
-            bookName: registryEntry ? "" : mediaBookName(job.mediaInfo, job.targetLanguage, job.filename)
+            bookName: registryEntry ? "" : bookName
           });
           await this._rememberBook(job, registryEntry, data.book_id || data.project_id || "");
         } catch (error) {
           await this._rememberBook(job, registryEntry, error.bookId || error.projectId || error.details?.book_id || error.details?.project_id || "");
-          throw error;
+          if (!registryEntry?.bookId || !isDuplicateImportError(error)) throw error;
+
+          // ContextWeave v1 cannot rerun an input already imported into a book.
+          // Roll over to a fresh book so retries can make progress again.
+          try {
+            const data = await this.contextweaveCli.run({
+              inputPath,
+              outputPath,
+              format: job.format,
+              bookId: "",
+              bookName
+            });
+            await this._rememberBook(job, null, data.book_id || data.project_id || "");
+          } catch (retryError) {
+            await this._rememberBook(
+              job,
+              null,
+              retryError.bookId || retryError.projectId || retryError.details?.book_id || retryError.details?.project_id || ""
+            );
+            throw retryError;
+          }
         }
       });
 
@@ -271,7 +308,8 @@ class TranslationManager {
     return null;
   }
 
-  async _recoverCachedBySourceHash({ requestKey, registryKey, translationKey, targetLanguage, sourceHash, fingerprint }) {
+  async _recoverCachedBySourceHash({ requestKey, ...source }) {
+    const { registryKey, translationKey, targetLanguage, sourceHash } = source;
     const entries = await listMetadataFiles(this.config.translationDir);
     for (const entry of entries) {
       const metadata = await readJsonIfExists(path.join(this.config.translationDir, entry));
@@ -285,13 +323,9 @@ class TranslationManager {
       if (!cached) continue;
 
       await this._writeCacheMetadata(requestKey, {
+        ...source,
         cacheKey: metadata.cacheKey,
-        format: cached.format,
-        translationKey,
-        sourceHash,
-        registryKey,
-        targetLanguage,
-        fingerprint
+        format: cached.format
       });
       return { ...cached, cacheKey: metadata.cacheKey };
     }
@@ -391,5 +425,14 @@ function compareReusableBooks(left, right) {
     right.totalChunks - left.totalChunks ||
     right.modifiedAt - left.modifiedAt ||
     left.bookId.localeCompare(right.bookId)
+  );
+}
+
+function isDuplicateImportError(error) {
+  const importedCount = Number(error?.details?.imported_count);
+  if (importedCount !== 0) return false;
+  return (
+    error?.code === "unsupported_import" ||
+    error?.message === "contextweave-cli run expects exactly one imported document in v1."
   );
 }

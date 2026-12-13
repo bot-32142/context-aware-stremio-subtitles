@@ -53,6 +53,7 @@ docker compose -f docker-compose.yml -f docker-compose.translation.yml up -d --b
 | --- | --- |
 | `TARGET_LANGUAGE` | One target language for translated subtitles. Accepts names, ISO codes, or ContextWeave presets such as `Spanish`, `spa`, `Español`, and `中文（繁體）`. |
 | `SOURCE_LANGUAGES` | Comma-separated source subtitle filters using names or ISO codes, for example `eng,jpn`. ContextWeave detects the selected subtitle's actual source language. |
+| `OPENAI_API_KEY` | Required by the GPT-6 Luna profile. Store it in the private project `.env` file. |
 | `DEEPSEEK_API_KEY` | Required for the built-in DeepSeek ContextWeave profiles. |
 | `CONTEXTWEAVE_PROFILE_FILE` | Translation profile. Usually `./docker/profiles/translation-deepseek-budget.env` or `./docker/profiles/translation-deepseek-balanced.env`. |
 | `ADDON_PROFILE_FILE` | Subtitle provider profile. Default is `./docker/profiles/public.env`. |
@@ -82,7 +83,7 @@ Budget profile, Spanish:
 TARGET_LANGUAGE=Spanish DEEPSEEK_API_KEY="sk-your-deepseek-key" docker compose -f docker-compose.yml -f docker-compose.translation.yml up -d --build
 ```
 
-Balanced profile:
+Alternate Flash profile:
 
 ```bash
 CONTEXTWEAVE_PROFILE_FILE=./docker/profiles/translation-deepseek-balanced.env DEEPSEEK_API_KEY="sk-your-deepseek-key" docker compose -f docker-compose.yml -f docker-compose.translation.yml up -d --build
@@ -115,11 +116,14 @@ docker compose -f docker-compose.yml -f docker-compose.translation.yml -f docker
 
 ## ContextWeave Profiles
 
-- `translation-deepseek-budget.env`: default cheaper profile
-- `translation-deepseek-balanced.env`: more Pro usage
+- `translation-openai-luna.env` uses OpenAI `gpt-6-luna` for all translation stages.
+- `translation-deepseek-budget.env`: default V4 Flash-only profile
+- `translation-deepseek-balanced.env`: alternate V4 Flash-only profile (name retained for compatibility)
 - `docker-compose.custom-contextweave-config.yml`: use your own `contextweave.yaml`
 
-The built-in Docker translation profiles already set:
+To select Luna, set `CONTEXTWEAVE_PROFILE_FILE=./docker/profiles/translation-openai-luna.env` and `OPENAI_API_KEY` in `.env`. Run the translation Compose command above with `--build`. The profile uses `docker/contextweave_luna.py` to keep language detection at the model's supported temperature and skip term memory. It retains glossary extraction and translation. Dynamic chunk summaries and polishing are disabled. ContextWeave 0.3.1 saves separate per-book profiles, so switching the default alone only configures new books.
+
+The DeepSeek profiles use the following defaults.
 
 - `ENABLE_TRANSLATION=true`
 - `CONTEXTWEAVE_CLI_CMD=uvx --from contextweave==0.3.1 --python 3.12 --torch-backend cpu contextweave-cli`
@@ -130,6 +134,8 @@ The built-in Docker translation profiles already set:
 
 ## Notes
 
+- Translation uses the previous episode's successful source language when available for the same show, season and target language. Within that language an exact video hash wins, followed by the same subtitle provider and release group.
+- Before invoking ContextWeave the addon filters malformed text, drawing paths, animation frames and karaoke fragments locally. It tries up to four candidates from a recent search. When none are usable, translation stops without an API call. Direct downloads and completed translations keep their original content.
 - Data is persisted in `./data`.
 - The first translation can be slow while Docker and `uv` prepare the ContextWeave environment.
 - The bundled profiles pin ContextWeave package `0.3.1` (the package shipped by the v2.8.2 release) and render `TARGET_LANGUAGE` into a validated native-script preset.
